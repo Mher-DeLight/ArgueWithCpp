@@ -41,9 +41,9 @@ std::unique_ptr<Object> argwc::readObject() {
     byte type = file_data[cursor];
     cursor++;
 
-    // READ INFO
-    bool is_required = (file_data[cursor] & (1 << 0)) == 1;
-    bool is_ordered = (file_data[cursor] & (1 << 1)) == 1;
+    // READ INFO - bit0 required, bit1 ordered (ordered only meaningful on Object_Block)
+    bool is_required = (file_data[cursor] & (1 << 0)) != 0;
+    bool is_ordered = (file_data[cursor] & (1 << 1)) != 0;
     cursor++;
 
     // READ NAME
@@ -64,7 +64,7 @@ std::unique_ptr<Object> argwc::readObject() {
         cursor++;
     }
 
-    // READ CHILDREN
+    // READ CHILDREN into a temporary container (is_ordered lives on type-1 blocks only)
     byte childcount = file_data[cursor];
     cursor++;
     std::unique_ptr<Object_Block> block;
@@ -74,8 +74,6 @@ std::unique_ptr<Object> argwc::readObject() {
             block->children.push_back(readObject());
         }
     }
-    if (block)
-        block->is_ordered = is_ordered;
 
     // CONSTRUCT AND RETURN NODE
     std::unique_ptr<Object> node;
@@ -85,6 +83,10 @@ std::unique_ptr<Object> argwc::readObject() {
                                      std::to_string(cursor));
             break;
         case uint8_t(1):
+            // Object_Block / scope: is_ordered applies only here
+            if (!block)
+                block = std::make_unique<Object_Block>();
+            block->is_ordered = is_ordered;
             node = std::move(block);
             break;
         case uint8_t(2):
@@ -100,25 +102,37 @@ std::unique_ptr<Object> argwc::readObject() {
             break;
     }
 
-    return std::move(node);
+    return node;
 }
 void argwc::read_config() {
     while (cursor < file_data.size()) {
         entry_point->children.push_back(readObject());
     }
 }
+
+// Flatten Object_Block scopes into the active list. is_ordered stays on the block;
+// children become independently active so ordered scopes participate in parsing.
+static void activate_object(Object* obj, std::vector<Object*>& active_objs) {
+    if (auto* blk = dynamic_cast<Object_Block*>(obj)) {
+        for (auto& child : blk->children) {
+            activate_object(child.get(), active_objs);
+        }
+        return;
+    }
+    active_objs.push_back(obj);
+}
+
 void argwc::read_arguments() {
     std::unordered_set<std::string> provided_args;
     for (int i = 1; i < argc; ++i) { // 1 is the program name, skip it
         provided_args.insert(std::string(argv[i]));
     }
 
-    // we'll build active object list starting from top-level Objects, when a flag
-    // with an if_passed block is present in rhe args, its block children become active too
+    // Build active object list from top-level objects, expanding scope blocks.
     std::vector<Object*> active_objs;
     active_objs.reserve(entry_point->children.size());
     for (auto& obj : entry_point->children) {
-        active_objs.push_back(obj.get());
+        activate_object(obj.get(), active_objs);
     }
 
     std::unordered_set<std::string> activated_flags;
@@ -130,7 +144,7 @@ void argwc::read_arguments() {
                 if (flg->block && provided_args.contains(flg->flag_text) &&
                     !activated_flags.contains(flg->name)) {
                     for (auto& child : flg->block->children) {
-                        active_objs.push_back(child.get());
+                        activate_object(child.get(), active_objs);
                     }
                     activated_flags.insert(flg->name);
                     changed = true;
@@ -143,11 +157,11 @@ void argwc::read_arguments() {
     // collect all known flag texts so we can separate positional args
     std::unordered_set<std::string> all_flag_texts;
     std::unordered_set<std::string> all_val_prefixes;
-    for (auto& obj : entry_point->children) {
-        if (auto flg = dynamic_cast<Object_Flag*>(obj.get())) {
+    for (auto* obj : active_objs) {
+        if (auto flg = dynamic_cast<Object_Flag*>(obj)) {
             all_flag_texts.insert(flg->flag_text);
         }
-        if (auto val = dynamic_cast<Object_Val*>(obj.get())) {
+        if (auto val = dynamic_cast<Object_Val*>(obj)) {
             all_val_prefixes.insert(val->prefix_text);
         }
     }
@@ -202,7 +216,7 @@ void argwc::read_arguments() {
 
                 if (arg->block && !activated_args.contains(arg->name)) {
                     for (auto& child : arg->block->children) {
-                        active_objs.push_back(child.get());
+                        activate_object(child.get(), active_objs);
                     }
                     activated_args.insert(arg->name);
                 }
@@ -217,7 +231,7 @@ void argwc::read_arguments() {
 
                     if (val->block && !activated_vals.contains(val->name)) {
                         for (auto& child : val->block->children) {
-                            active_objs.push_back(child.get());
+                            activate_object(child.get(), active_objs);
                         }
                         activated_vals.insert(val->name);
                     }
